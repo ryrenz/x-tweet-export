@@ -369,10 +369,6 @@
     return !!(state.auth.authorization && state.auth.csrfToken);
   }
 
-  function hasUserTweetsTemplate() {
-    return !!state.queryIdMap['UserTweets'];
-  }
-
   // =========================================================================
   // Default features / fieldToggles for UserTweets when not captured from a live request
   // =========================================================================
@@ -403,6 +399,36 @@
   });
   const DEFAULT_FIELD_TOGGLES = JSON.stringify({
     "withArticlePlainText": false
+  });
+
+  // SearchTimeline endpoint fallback features. Currently identical to UserTweets
+  // (X uses the same flag set across most timeline endpoints), kept as a separate
+  // const so it can diverge if X later rejects unknown flags on this endpoint.
+  // Captured templates from a live request are always preferred over this fallback.
+  const DEFAULT_SEARCH_FEATURES = JSON.stringify({
+    "rweb_tipjar_consumption_enabled": true,
+    "responsive_web_graphql_exclude_directive_enabled": true,
+    "verified_phone_label_enabled": false,
+    "creator_subscriptions_tweet_preview_api_enabled": true,
+    "responsive_web_graphql_timeline_navigation_enabled": true,
+    "responsive_web_graphql_skip_user_profile_image_extensions_enabled": false,
+    "communities_web_enable_tweet_community_results_fetch": true,
+    "c9s_tweet_anatomy_moderator_badge_enabled": true,
+    "articles_preview_enabled": true,
+    "responsive_web_edit_tweet_api_enabled": true,
+    "graphql_is_translatable_rweb_tweet_is_translatable_enabled": true,
+    "view_counts_everywhere_api_enabled": true,
+    "longform_notetweets_consumption_enabled": true,
+    "responsive_web_twitter_article_tweet_consumption_enabled": true,
+    "tweet_awards_web_tipping_enabled": false,
+    "creator_subscriptions_quote_tweet_preview_enabled": false,
+    "freedom_of_speech_not_reach_fetch_enabled": true,
+    "standardized_nudges_misinfo": true,
+    "tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled": true,
+    "rweb_video_timestamps_enabled": true,
+    "longform_notetweets_rich_text_read_enabled": true,
+    "longform_notetweets_inline_media_enabled": true,
+    "responsive_web_enhance_cards_enabled": false
   });
 
   // UserByScreenName endpoint has a different features contract
@@ -441,9 +467,34 @@
   const RATE_LIMIT_BACKOFF_MS = [30000, 60000, 120000, 240000];
   const MAX_RATE_LIMIT_RETRIES = RATE_LIMIT_BACKOFF_MS.length;
 
-  // Progress persistence — saved per userId, expires after 30 min
+  // Progress persistence — saved per export target, expires after 30 min.
+  // Profile mode keys on userId; search mode keys on a hash of the raw query so
+  // distinct searches don't pollute each other.
   const PROGRESS_RESUME_TTL_MS = 30 * 60 * 1000;
   const PROGRESS_KEY_PREFIX = 'progress:';
+
+  function djb2Hash(str) {
+    let hash = 5381;
+    for (let i = 0; i < str.length; i++) {
+      hash = ((hash << 5) + hash) + str.charCodeAt(i);
+      hash |= 0; // force 32-bit
+    }
+    return Math.abs(hash).toString(36);
+  }
+
+  function buildSnapshotKey(source, userId, query) {
+    if (source === 'search') {
+      // Canonicalize the query: trim, lowercase, collapse internal whitespace runs.
+      // This way `from:user  min_faves:100` and `from:user min_faves:100` resume
+      // each other, but distinct queries still hash separately.
+      const canon = (query || '').trim().toLowerCase().replace(/\s+/g, ' ');
+      // Defensive: refuse to build a key for an empty search query so callers
+      // can't accidentally pool unrelated runs under hash('').
+      if (!canon) return null;
+      return PROGRESS_KEY_PREFIX + 'search:' + djb2Hash(canon);
+    }
+    return PROGRESS_KEY_PREFIX + (userId || '');
+  }
 
   function computeAdaptiveDelay(remaining, limit) {
     if (!remaining || !limit || limit <= 0) return MID_FETCH_DELAY_MS;
@@ -516,21 +567,23 @@
     if (!Array.isArray(data.seenCursors)) return false;
     if (data.cursor != null && typeof data.cursor !== 'string') return false;
     if (data.minViews != null && typeof data.minViews !== 'number') return false;
+    if (data.source != null && data.source !== 'profile' && data.source !== 'search') return false;
+    if (data.searchQuery != null && typeof data.searchQuery !== 'string') return false;
     return true;
   }
 
-  async function loadProgress(userId) {
+  async function loadProgress(key) {
     try {
-      const data = await storageGet(PROGRESS_KEY_PREFIX + userId);
+      const data = await storageGet(key);
       if (!isValidProgressSnapshot(data)) {
         if (data) {
           // Drop malformed entry so it doesn't keep failing validation
-          storageDelete(PROGRESS_KEY_PREFIX + userId).catch(() => {});
+          storageDelete(key).catch(() => {});
         }
         return null;
       }
       if (Date.now() - data.timestamp > PROGRESS_RESUME_TTL_MS) {
-        storageDelete(PROGRESS_KEY_PREFIX + userId).catch(() => {});
+        storageDelete(key).catch(() => {});
         return null;
       }
       return data;
@@ -543,18 +596,20 @@
   // back-to-back saves (one per page) are safe to enqueue without awaiting.
   // Awaiting here would stall the pagination critical path by an extra
   // postMessage round-trip + write latency on every page.
-  function saveProgress(userId, snapshot) {
-    storageSet(PROGRESS_KEY_PREFIX + userId, snapshot).catch(() => {});
+  function saveProgress(key, snapshot) {
+    storageSet(key, snapshot).catch(() => {});
   }
 
-  function clearProgress(userId) {
-    return storageDelete(PROGRESS_KEY_PREFIX + userId).catch(() => {});
+  function clearProgress(key) {
+    return storageDelete(key).catch(() => {});
   }
 
   async function fetchAllTweets(userId, onProgress, maxTweets, options) {
     options = options || {};
     var limit = Math.min(maxTweets || DEFAULT_MAX_TWEETS, HARD_MAX_TWEETS);
     var minViews = options.minViews && options.minViews > 0 ? options.minViews : 0;
+    var source = options.source === 'search' ? 'search' : 'profile';
+    var searchQuery = (options.searchQuery || '').trim();
     var rateLimitRetries = 0;
     var giveUpFromRateLimit = false;
     var timelineExhausted = false;
@@ -562,11 +617,16 @@
     if (!isAuthReady()) {
       throw new Error('AUTH_NOT_READY');
     }
-    if (!hasUserTweetsTemplate()) {
+    // Endpoint-aware template check: search mode uses SearchTimeline, profile mode UserTweets
+    var endpointName = source === 'search' ? 'SearchTimeline' : 'UserTweets';
+    if (!state.queryIdMap[endpointName]) {
       throw new Error('TEMPLATE_NOT_READY');
     }
+    if (source === 'search' && !searchQuery) {
+      throw new Error('SEARCH_QUERY_EMPTY');
+    }
 
-    const queryId = state.queryIdMap['UserTweets'];
+    const queryId = state.queryIdMap[endpointName];
     // Resume snapshots may have been collected under a different (or no) views filter.
     // Re-apply the current minViews to keep the final output consistent with what the
     // user selected this run, instead of leaking stale low-views tweets from earlier runs.
@@ -605,24 +665,41 @@
         break;
       }
 
-      const variables = {
-        userId: userId,
-        count: TWEETS_PER_PAGE,
-        includePromotedContent: false,
-        withQuickPromoteEligibilityTweetFields: false,
-        withVoice: true,
-        withV2Timeline: true,
-      };
+      let variables;
+      if (source === 'search') {
+        // SearchTimeline GraphQL — `product: Latest` is reverse-chronological,
+        // `Top` is relevance-ranked. We want chronological for export use cases.
+        variables = {
+          rawQuery: searchQuery,
+          count: TWEETS_PER_PAGE,
+          querySource: 'typed_query',
+          product: 'Latest',
+        };
+      } else {
+        variables = {
+          userId: userId,
+          count: TWEETS_PER_PAGE,
+          includePromotedContent: false,
+          withQuickPromoteEligibilityTweetFields: false,
+          withVoice: true,
+          withV2Timeline: true,
+        };
+      }
       if (cursor) {
         variables.cursor = cursor;
       }
 
       const params = new URLSearchParams();
       params.set('variables', JSON.stringify(variables));
-      params.set('features', state.featuresMap['UserTweets'] || DEFAULT_FEATURES);
-      params.set('fieldToggles', state.fieldTogglesMap['UserTweets'] || DEFAULT_FIELD_TOGGLES);
+      const featuresFallback = source === 'search' ? DEFAULT_SEARCH_FEATURES : DEFAULT_FEATURES;
+      params.set('features', state.featuresMap[endpointName] || featuresFallback);
+      // SearchTimeline doesn't use fieldToggles; only set it for UserTweets to avoid
+      // X rejecting the request with an unknown query parameter.
+      if (source !== 'search') {
+        params.set('fieldToggles', state.fieldTogglesMap[endpointName] || DEFAULT_FIELD_TOGGLES);
+      }
 
-      const apiUrl = 'https://x.com/i/api/graphql/' + queryId + '/UserTweets?' + params.toString();
+      const apiUrl = 'https://x.com/i/api/graphql/' + queryId + '/' + endpointName + '?' + params.toString();
 
       let response;
       try {
@@ -751,14 +828,19 @@
     let nextCursor = null;
 
     try {
-      // Try multiple response paths — X changes these periodically
+      // Try multiple response paths — X changes these periodically.
+      // Profile timeline (UserTweets) and search timeline (SearchTimeline) live at
+      // different roots in the GraphQL response; we probe both before giving up.
       var userResult = json?.data?.user?.result;
       // Handle UserUnavailable
       if (userResult?.__typename === 'UserUnavailable') {
         return { tweets: [], nextCursor: null };
       }
       var timeline = userResult?.timeline_v2?.timeline
-        || userResult?.timeline?.timeline;
+        || userResult?.timeline?.timeline
+        // SearchTimeline paths — canonical X web-client shapes
+        || json?.data?.search_by_raw_query?.search_timeline?.timeline
+        || json?.data?.search?.timeline_response?.timeline;
       var instructions = timeline?.instructions || [];
 
       for (var ii = 0; ii < instructions.length; ii++) {
@@ -939,6 +1021,17 @@
     return '"' + str.replace(/"/g, '""') + '"';
   }
 
+  // Reduce a free-form search query to a filesystem-safe stub.
+  // Keeps letters/digits/underscore/hyphen, replaces everything else with `-`,
+  // collapses runs, trims trailing separators. Caller still applies a length cap.
+  function sanitizeForFilename(s) {
+    if (!s) return '';
+    return String(s)
+      .replace(/[^A-Za-z0-9_-]+/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-+|-+$/g, '');
+  }
+
   function formatDate(dateStr) {
     try {
       const d = new Date(dateStr);
@@ -973,6 +1066,8 @@
     const format = (payload && payload.format) || 'csv';
     const maxTweets = (payload && payload.maxTweets) || DEFAULT_MAX_TWEETS;
     const minViews = (payload && payload.minViews) || 0;
+    const source = (payload && payload.source) === 'search' ? 'search' : 'profile';
+    const searchQuery = source === 'search' ? ((payload && payload.searchQuery) || '').trim() : '';
     const resume = payload && payload.resume;
 
     // Try all fallbacks before checking readiness
@@ -983,19 +1078,27 @@
       sendToBridge('EXPORT_ERROR', { error: 'NOT_READY' });
       return;
     }
-    if (!hasUserTweetsTemplate()) {
+    // Endpoint-aware template readiness check
+    const requiredEndpoint = source === 'search' ? 'SearchTimeline' : 'UserTweets';
+    if (!state.queryIdMap[requiredEndpoint]) {
       sendToBridge('EXPORT_ERROR', { error: 'TEMPLATE_NOT_READY' });
       return;
     }
+    if (source === 'search' && !searchQuery) {
+      sendToBridge('EXPORT_ERROR', { error: 'SEARCH_QUERY_EMPTY' });
+      return;
+    }
 
+    // userId is required for profile mode; for search it's optional (filename only)
     const userId = state.profile.userId;
-    if (!userId) {
+    if (source === 'profile' && !userId) {
       sendToBridge('EXPORT_ERROR', { error: 'NO_USER_ID' });
       return;
     }
     // Capture screenName locally so a profile switch mid-export doesn't poison
     // the saved snapshot's tag or the final download filename.
     const screenName = state.profile.screenName || 'unknown';
+    const snapshotKey = buildSnapshotKey(source, userId, searchQuery);
 
     state.exporting = true;
     state.pauseRequested = false;
@@ -1003,9 +1106,13 @@
 
     const fetchOptions = {
       minViews: minViews,
+      source: source,
+      searchQuery: searchQuery,
       onPageDone: (snapshot) => {
-        saveProgress(userId, {
+        saveProgress(snapshotKey, {
           screenName: screenName,
+          source: source,
+          searchQuery: searchQuery,
           format: format,
           maxTweets: maxTweets,
           minViews: minViews,
@@ -1036,7 +1143,7 @@
       const scannedTotal = result.scanned;
 
       if (tweets.length === 0) {
-        await clearProgress(userId);
+        await clearProgress(snapshotKey);
         sendToBridge('EXPORT_ERROR', { error: isPaused ? 'PAUSED_EMPTY' : 'NO_TWEETS' });
         state.exporting = false;
         return;
@@ -1046,7 +1153,7 @@
       // so the user can resume. Clear it on a clean finish (or on exhausted, since
       // there's nothing more to fetch).
       if (!isPartial && !isPaused) {
-        await clearProgress(userId);
+        await clearProgress(snapshotKey);
       }
 
       let content, mimeType, ext;
@@ -1064,7 +1171,15 @@
       const blobUrl = URL.createObjectURL(blob);
       const dateStr = new Date().toISOString().slice(0, 10);
       const tag = isPaused ? '_paused' : (isPartial ? '_partial' : (isExhausted ? '_exhausted' : ''));
-      const filename = '@' + screenName + '_tweets' + tag + '_' + dateStr + '.' + ext;
+      // Search-mode filename uses a sanitized query stub so multiple search exports
+      // don't collide and the user can tell them apart at a glance.
+      let filename;
+      if (source === 'search') {
+        const stub = sanitizeForFilename(searchQuery).slice(0, 60) || 'query';
+        filename = 'search_' + stub + tag + '_' + dateStr + '.' + ext;
+      } else {
+        filename = '@' + screenName + '_tweets' + tag + '_' + dateStr + '.' + ext;
+      }
 
       sendToBridge('EXPORT_DOWNLOAD', {
         url: blobUrl,
@@ -1169,6 +1284,44 @@
     const container = document.createElement('div');
     container.id = CONTAINER_ID;
 
+    // Source row — toggles between profile timeline and X advanced-search.
+    // Search mode reveals a free-text query input below; everything else (count,
+    // min-views, format, button) is shared.
+    const sourceRow = document.createElement('div');
+    sourceRow.className = 'x-tweet-export-slider-row';
+    const sourceLabel = document.createElement('span');
+    sourceLabel.className = 'x-tweet-export-slider-label';
+    sourceLabel.textContent = 'Source';
+    const sourceSelect = document.createElement('select');
+    sourceSelect.id = 'x-tweet-export-source';
+    sourceSelect.className = 'x-tweet-export-select x-tweet-export-source-select';
+    [
+      { value: 'profile', label: 'Profile timeline' },
+      { value: 'search', label: 'Advanced search' },
+    ].forEach((opt) => {
+      const o = document.createElement('option');
+      o.value = opt.value;
+      o.textContent = opt.label;
+      sourceSelect.appendChild(o);
+    });
+    sourceRow.appendChild(sourceLabel);
+    sourceRow.appendChild(sourceSelect);
+
+    // Search query row — shown only when Source = search.
+    const queryRow = document.createElement('div');
+    queryRow.className = 'x-tweet-export-slider-row x-tweet-export-query-row';
+    queryRow.style.display = 'none';
+    const queryLabel = document.createElement('span');
+    queryLabel.className = 'x-tweet-export-slider-label';
+    queryLabel.textContent = 'Query';
+    const queryInput = document.createElement('input');
+    queryInput.type = 'text';
+    queryInput.id = 'x-tweet-export-query';
+    queryInput.className = 'x-tweet-export-query-input';
+    queryInput.placeholder = 'e.g. from:user since:2024-01-01 min_faves:1000';
+    queryRow.appendChild(queryLabel);
+    queryRow.appendChild(queryInput);
+
     // Count slider — 50 to 3000 tweets, step 50
     const countCtl = makeSliderRow(
       'Count',
@@ -1221,9 +1374,21 @@
     actionRow.appendChild(formatSelect);
     actionRow.appendChild(btn);
 
+    container.appendChild(sourceRow);
+    container.appendChild(queryRow);
     container.appendChild(countCtl.row);
     container.appendChild(minViewsCtl.row);
     container.appendChild(actionRow);
+
+    // Source toggle: show/hide query input + pre-fill default query when entering search mode
+    sourceSelect.addEventListener('change', () => {
+      const isSearch = sourceSelect.value === 'search';
+      queryRow.style.display = isSearch ? '' : 'none';
+      if (isSearch && !queryInput.value) {
+        const sn = state.profile.screenName;
+        queryInput.value = sn ? 'from:' + sn : '';
+      }
+    });
 
     // Warning shown when count or filtering raises rate-limit / completion risk
     const warning = document.createElement('div');
@@ -1269,17 +1434,26 @@
       const maxTweets = parseInt(countCtl.slider.value, 10);
       const minViewsIdx = parseInt(minViewsCtl.slider.value, 10);
       const minViews = VIEW_THRESHOLDS[minViewsIdx] || 0;
+      const source = sourceSelect.value === 'search' ? 'search' : 'profile';
+      const searchQuery = source === 'search' ? queryInput.value.trim() : '';
       const userId = state.profile.userId;
 
-      // Check for resumable progress on this user before starting fresh
+      // Resume snapshot lookup is keyed by export target (userId for profile mode,
+      // canonicalized query hash for search mode) so distinct targets don't collide.
+      // buildSnapshotKey returns null for empty search queries — skip resume in that case.
+      const snapshotKey = buildSnapshotKey(source, userId, searchQuery);
+
       let resume = null;
-      if (userId) {
-        const saved = await loadProgress(userId).catch(() => null);
+      if (snapshotKey) {
+        const saved = await loadProgress(snapshotKey).catch(() => null);
         if (saved && Array.isArray(saved.tweets) && saved.tweets.length > 0) {
           const ageMin = Math.round((Date.now() - saved.timestamp) / 60000);
           const savedMinViews = typeof saved.minViews === 'number' ? saved.minViews : 0;
           const filterMismatch = savedMinViews !== minViews;
-          let msg = 'Found unfinished export: ' + saved.tweets.length + ' tweets fetched ' + ageMin + ' min ago.\n';
+          const targetLabel = source === 'search'
+            ? 'search "' + (saved.searchQuery || searchQuery) + '"'
+            : '@' + (saved.screenName || 'this profile');
+          let msg = 'Found unfinished export for ' + targetLabel + ': ' + saved.tweets.length + ' tweets fetched ' + ageMin + ' min ago.\n';
           if (filterMismatch) {
             const savedLabel = savedMinViews ? formatViewsLabel(savedMinViews) : 'any';
             const currentLabel = minViews ? formatViewsLabel(minViews) : 'any';
@@ -1296,12 +1470,12 @@
           if (window.confirm(msg)) {
             resume = saved;
           } else {
-            await clearProgress(userId).catch(() => {});
+            await clearProgress(snapshotKey).catch(() => {});
           }
         }
       }
 
-      sendToBridge('TRIGGER_EXPORT_FROM_UI', { format, maxTweets, minViews, resume });
+      sendToBridge('TRIGGER_EXPORT_FROM_UI', { format, maxTweets, minViews, source, searchQuery, resume });
     });
 
     injectButton(container);
@@ -1511,6 +1685,7 @@
           NO_TWEETS: 'No tweets found for this user',
           PARSE_ERROR: 'Failed to parse response',
           PAUSED_EMPTY: 'Stopped before any tweet was fetched',
+          SEARCH_QUERY_EMPTY: 'Enter a search query (e.g. from:user since:...)',
         };
         const msg = errorMessages[payload.error] || ('Error: ' + payload.error);
         updateButtonState('error', msg);

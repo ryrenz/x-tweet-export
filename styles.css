@@ -84,6 +84,42 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* Source select (Profile vs Search) — wider than the slider value column to fit the option text */
+.x-tweet-export-source-select {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+/* Free-text search query input */
+.x-tweet-export-query-input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid rgb(83, 100, 113);
+  border-radius: 9999px;
+  background: transparent;
+  color: rgb(231, 233, 234);
+  font-size: 12px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  outline: none;
+}
+
+.x-tweet-export-query-input:hover {
+  border-color: rgb(139, 152, 165);
+}
+
+.x-tweet-export-query-input:focus {
+  border-color: rgb(29, 155, 240);
+}
+
+.x-tweet-export-query-input::placeholder {
+  color: rgb(110, 118, 125);
+}
+
 .x-tweet-export-select {
   height: 34px;
   padding: 0 10px;
